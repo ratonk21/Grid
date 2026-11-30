@@ -15,6 +15,7 @@
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';document.head.appendChild(s)"></script>
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Lato:wght@300;400;700;900&family=JetBrains+Mono:wght@400;500;700&display=swap');
 :root{
@@ -284,7 +285,7 @@ header p{font-size:12px;color:rgba(255,255,255,.55);margin-top:2px;}
 <header>
   <div class="ubi-logo">ubi<b>cquia</b><span class="dot">.</span></div>
   <div class="ubi-sep"></div>
-  <div class="tool-tag">TransLoad v4.2</div>
+  <div class="tool-tag">TransLoad v4.3</div>
   <div style="flex:1">
     <h1 id="h1Title">Estudio de Cargabilidad — Transformador</h1>
     <p id="headerSub" data-en="Upload a CSV file to begin" data-es="Cargue un CSV para comenzar">Cargue un CSV para comenzar</p>
@@ -310,9 +311,9 @@ header p{font-size:12px;color:rgba(255,255,255,.55);margin-top:2px;}
   <div id="stepUpload">
     <div class="upload-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
       <div class="ico">📂</div>
-      <p><strong data-en="Click or drag" data-es="Haga clic o arrastre">Haga clic o arrastre</strong> <span data-en="your CSV file here" data-es="su archivo CSV aquí">su archivo CSV aquí</span></p>
+      <p><strong data-en="Click or drag" data-es="Haga clic o arrastre">Haga clic o arrastre</strong> <span data-en="your CSV or Excel file here" data-es="su archivo CSV o Excel aquí">su archivo CSV o Excel aquí</span></p>
       <p style="margin-top:5px;font-size:11px;color:var(--text3)" data-en="Expected format: transformer monitoring data with electrical, quality and geolocation columns" data-es="Formato esperado: datos de monitoreo de transformador con columnas eléctricas, de calidad y georeferenciación">Formato esperado: datos de monitoreo de transformador con columnas eléctricas, de calidad y georeferenciación</p>
-      <input type="file" id="fileInput" accept=".csv"/>
+      <input type="file" id="fileInput" accept=".csv,.xlsx,.xls"/>
     </div>
     <div style="text-align:center;margin-top:16px">
       <button onclick="loadDemo()" style="background:#22B0E1;color:#fff;border:none;border-radius:9px;padding:11px 22px;font-size:14px;font-weight:700;cursor:pointer" data-en="▶ Load example (real data)" data-es="▶ Ver ejemplo (datos reales)">▶ Ver ejemplo (datos reales)</button>
@@ -642,16 +643,59 @@ function goStep(n){
 /* ════════════════════════════════════════
    LOAD FILE → STEP 2
 ════════════════════════════════════════ */
+/* v4.3 — INGESTA: CSV o Excel (detección por contenido, no por extensión) y
+   cabeceras UbiVu en inglés normalizadas a los nombres ES que usa la herramienta.
+   El cálculo y el render no cambian: solo se les entrega el mismo esquema de siempre. */
+const HDR_EN2ES={
+  'date':'Fecha','last updated':'Actualizada','kva rating':'Clasificación kVA','operating kva':'KVA de operación',
+  'nominal voltage':'Voltaje nominal','oil temperature':'Temperatura del Aceite','voltage imbalance':'Desequilibrio de voltaje',
+  'node name':'Nombre del nodo','node id':'ID de nodo','transformer id':'Identificación del Transformador','serial number':'Número de serie',
+  'latitude':'Latitud','longitude':'Longitud','substation':'Subestación','feeder':'Alimentador','network type':'Tipo de red','phase':'Fase'
+};
+['1','2','3'].forEach(n=>{
+  HDR_EN2ES['x'+n+' current']='Corriente X'+n; HDR_EN2ES['x'+n+' voltage']='X'+n+' Voltaje'; HDR_EN2ES['x'+n+' pf']='X'+n+' FP';
+  HDR_EN2ES['x'+n+' power (kw)']='Potencia X'+n+' (kW)';
+  HDR_EN2ES['current x'+n+' thd']='Corriente X'+n+' THD'; HDR_EN2ES['voltage x'+n+' thd']='Tensión X'+n+' THD';
+});
+function normalizeHeaders(data){
+  const keys=Object.keys(data[0]),low=new Set(keys.map(k=>k.trim().toLowerCase())),map={};
+  let n=0;
+  keys.forEach(k=>{const es=HDR_EN2ES[k.trim().toLowerCase()];
+    if(es&&!low.has(es.toLowerCase())){map[k]=es;n++;}else map[k]=k;});
+  if(!n)return data;
+  const out=data.map(r=>{const o={};for(const k of keys)o[map[k]]=r[k];return o;});
+  /* El export UbiVu EN viene del más reciente al más antiguo: se ordena ascendente para que
+     período y series temporales se lean igual que en el formato original. */
+  const tk=Object.keys(out[0]).find(k=>/^fecha$|actualizada/i.test(k.trim()));
+  if(tk&&out.length>1){
+    const T=out.map(r=>new Date(r[tk]).getTime());
+    if(T.every(v=>!isNaN(v))&&T[0]>T[T.length-1])
+      return out.map((r,i)=>[T[i],i,r]).sort((x,y)=>x[0]-y[0]||y[1]-x[1]).map(x=>x[2]);
+  }
+  return out;
+}
 function loadFile(file){
   if(!file)return;
   const reader=new FileReader();
-  reader.onload=e=>ingest(e.target.result,file.name);
-  reader.readAsText(file);
+  reader.onerror=()=>alert(LANG==='es'?'No se pudo leer el archivo.':'Could not read the file.');
+  reader.onload=e=>{
+    try{
+      const b=new Uint8Array(e.target.result);
+      const isZip=b[0]===0x50&&b[1]===0x4B, isOle=b[0]===0xD0&&b[1]===0xCF;
+      if(isZip||isOle){
+        if(typeof XLSX==='undefined'){alert(LANG==='es'?'No se pudo cargar el lector de Excel (sin conexión). Exporte en CSV o reintente.':'Excel reader could not be loaded (offline). Export as CSV or retry.');return;}
+        const wb=XLSX.read(b,{type:'array'});
+        ingest(XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]]),file.name);
+      }else ingest(new TextDecoder('utf-8').decode(b),file.name);
+    }catch(err){alert((LANG==='es'?'Archivo no reconocido: ':'Unrecognized file: ')+err.message);}
+  };
+  reader.readAsArrayBuffer(file);
 }
 function loadDemo(){ ingest(DEMO_CSV, LANG==='es'?'Ejemplo · 2414UTMF03566 (Cuenca, Ecuador)':'Example · 2414UTMF03566 (Cuenca, Ecuador)'); }
 function ingest(text,name){
-  const data=Papa.parse(text,{header:true,skipEmptyLines:true,dynamicTyping:true}).data;
-  if(!data.length){alert(LANG==='es'?'CSV vacío o formato no reconocido.':'Empty CSV or unrecognized format.');return;}
+  let data=Papa.parse(text,{header:true,skipEmptyLines:true,dynamicTyping:true}).data;
+  if(!data.length){alert(LANG==='es'?'Archivo vacío o formato no reconocido.':'Empty file or unrecognized format.');return;}
+  data=normalizeHeaders(data);
   RAW=data;
 
   // Auto-detect KVA nominal — placa primero (Clasificación/Rating), nunca la carga viva
@@ -1118,7 +1162,7 @@ function buildDashboard(){
     <div>${$('infoStrip').textContent.replace(/\s+/g,' ')}</div>
     <div>KVA nominal: <b>${kvaNom} kVA</b> · V nominal: <b>${vNom} V</b> · ${LANG==='es'?'Lím. sobrecarga':'Overload lim.'}: <b>${overLim}%</b> · ${LANG==='es'?'Sobrecarga adic.':'Add. overload'}: <b>${extraLim}%</b></div>
     <div>${LANG==='es'?'Límite regulatorio voltaje':'Voltage reg. limit'}: <b>${presetLabelPDF}</b> (+${pHi}% / -${pLo}%) · ${LANG==='es'?'Rango':'Range'}: <b>${r2(vNom*(1-pLo/100))}V – ${r2(vNom*(1+pHi/100))}V</b></div>
-    <div style="color:var(--text3);font-size:10px">${LANG==='es'?'Generado':'Generated'}: ${now} · TransLoad v4.2 · ${LANG==='es'?'Secciones':'Sections'}: ${[...sel].join(', ')}</div>`;
+    <div style="color:var(--text3);font-size:10px">${LANG==='es'?'Generado':'Generated'}: ${now} · TransLoad v4.3 · ${LANG==='es'?'Secciones':'Sections'}: ${[...sel].join(', ')}</div>`;
 }
 
 /* ════════════════════════════════════════
